@@ -1,0 +1,23 @@
+services:
+  dockge-mcp:
+    # Build locally or pull from GHCR after enabling GitHub Actions:
+    # image: ghcr.io/<your-github-username>/dockge-mcp:latest
+    build: .
+    container_name: dockge-mcp
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Match your Dockge stacks directory (e.g. /volume1/Docker/dockge/stacks on Asustor NAS)
+      - /volume1/Docker/dockge/stacks:/opt/stacks
+    environment:
+      # Generate with: openssl rand -hex 32
+      DOCKGE_MCP_API_TOKEN: ${DOCKGE_MCP_API_TOKEN:?Set DOCKGE_MCP_API_TOKEN in .env}
+      DOCKGE_MCP_STACKS_DIR: /opt/stacks
+      DOCKGE_MCP_PROTECTED_STACKS: dockge,dockge-enhanced,dockge-mcp
+      DOCKGE_MCP_ALLOW_ENV_READ: "true"
+      DOCKGE_MCP_ALLOW_ENV_WRITE: "true"
+      DOCKGE_MCP_COMPOSE_TIMEOUT: "300"
+      DOCKGE_MCP_LOG_LEVEL: INFO
+networks: {}
