@@ -110,7 +110,7 @@ def mask_container_env(env_list: list[str] | None) -> list[str]:
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
-    """ASGI middleware enforcing Authorization: Bearer <token> except on public paths."""
+    """ASGI middleware enforcing Bearer auth (static API token or signed OAuth access token)."""
 
     def __init__(
         self,
@@ -118,15 +118,30 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         token: str,
         *,
         allow_insecure_no_auth: bool = False,
+        public_url: str = "",
         public_paths: frozenset[str] = frozenset({"/health"}),
+        public_prefixes: tuple[str, ...] = ("/.well-known/", "/oauth/"),
     ) -> None:
         super().__init__(app)
         self._token = token
         self._allow_insecure = allow_insecure_no_auth
+        self._public_url = public_url
         self._public_paths = public_paths
+        self._public_prefixes = public_prefixes
+
+    def _is_public(self, path: str) -> bool:
+        if path in self._public_paths:
+            return True
+        return any(path.startswith(prefix) for prefix in self._public_prefixes)
+
+    def _www_authenticate(self, request: Request) -> str:
+        from dockge_mcp.oauth import get_public_base_url
+
+        base = get_public_base_url(request, self._public_url)
+        return f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource"'
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        if request.url.path in self._public_paths:
+        if request.method == "OPTIONS" or self._is_public(request.url.path):
             return await call_next(request)
 
         if self._allow_insecure and not self._token:
@@ -138,14 +153,20 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse(
                 {"error": "Missing or invalid Authorization header. Expected: Bearer <token>"},
                 status_code=401,
-                headers={"WWW-Authenticate": "Bearer"},
+                headers={"WWW-Authenticate": self._www_authenticate(request)},
             )
 
-        if not hmac.compare_digest(credentials.encode("utf-8"), self._token.encode("utf-8")):
-            return JSONResponse(
-                {"error": "Invalid bearer token."},
-                status_code=401,
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+        is_static_valid = hmac.compare_digest(
+            credentials.encode("utf-8"), self._token.encode("utf-8")
+        )
+        if not is_static_valid:
+            from dockge_mcp.oauth import verify_signed_token
+
+            if verify_signed_token(self._token, credentials, expected_typ="access") is None:
+                return JSONResponse(
+                    {"error": "Invalid or expired bearer token."},
+                    status_code=401,
+                    headers={"WWW-Authenticate": self._www_authenticate(request)},
+                )
 
         return await call_next(request)

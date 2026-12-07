@@ -260,7 +260,9 @@ def create_app(
     settings: Settings | None = None,
     docker_service: DockerService | None = None,
 ) -> Starlette:
-    """Build the full Starlette ASGI app with /mcp, /health, and BearerAuthMiddleware."""
+    """Build the full Starlette ASGI app with /mcp, /health, OAuth 2.1, and Bearer auth."""
+    from dockge_mcp.oauth import OAuthProvider
+
     cfg = settings or Settings()
     cfg.validate_startup()
 
@@ -280,9 +282,15 @@ def create_app(
         )
 
     app.add_route("/health", health, methods=["GET"])
+
+    oauth = OAuthProvider(master_token=cfg.api_token, public_url=cfg.public_url)
+    for route in oauth.routes():
+        app.router.routes.append(route)
+
     app.add_middleware(
         BearerAuthMiddleware,
         token=cfg.api_token,
         allow_insecure_no_auth=cfg.allow_insecure_no_auth,
+        public_url=cfg.public_url,
     )
     return app

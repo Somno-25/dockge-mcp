@@ -73,7 +73,7 @@ def test_bearer_auth_middleware(test_settings: Settings, fake_docker) -> None:
         # /mcp without Authorization fails with 401
         unauth = client.post("/mcp", json={})
         assert unauth.status_code == 401
-        assert unauth.headers.get("www-authenticate") == "Bearer"
+        assert (unauth.headers.get("www-authenticate") or "").startswith("Bearer")
 
         # /mcp with wrong token fails with 401
         wrong = client.post("/mcp", headers={"Authorization": "Bearer wrong-token"}, json={})

@@ -45,6 +45,13 @@ class Settings(BaseSettings):
             "(empty disables host check for reverse proxies)."
         ),
     )
+    public_url: str = Field(
+        default="",
+        description=(
+            "Optional external base URL for OAuth metadata "
+            "(auto-detected from forwarded headers if empty)."
+        ),
+    )
     allow_env_read: bool = Field(
         default=True,
         description="Allow reading plaintext .env files when explicitly confirmed.",
