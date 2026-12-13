@@ -16,7 +16,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -25,6 +25,21 @@ from starlette.routing import Route
 ACCESS_TOKEN_TTL_SECONDS = 30 * 24 * 3600  # 30 days
 REFRESH_TOKEN_TTL_SECONDS = 90 * 24 * 3600  # 90 days
 AUTH_CODE_TTL_SECONDS = 300  # 5 minutes
+MAX_REGISTERED_CLIENTS = 256
+_BLOCKED_REDIRECT_SCHEMES = frozenset({"javascript", "data", "vbscript"})
+
+
+def _is_valid_redirect_uri(uri: Any) -> bool:
+    """Validate a redirect URI registered via Dynamic Client Registration."""
+    if not isinstance(uri, str) or not uri:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in uri):
+        return False
+    parsed = urlparse(uri)
+    scheme = parsed.scheme.lower()
+    if not scheme or scheme in _BLOCKED_REDIRECT_SCHEMES or parsed.fragment:
+        return False
+    return not (scheme in {"http", "https"} and not parsed.netloc)
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -166,9 +181,16 @@ class OAuthProvider:
             return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
 
         redirect_uris = body.get("redirect_uris")
-        if not isinstance(redirect_uris, list) or not redirect_uris:
+        if (
+            not isinstance(redirect_uris, list)
+            or not redirect_uris
+            or not all(_is_valid_redirect_uri(u) for u in redirect_uris)
+        ):
             return JSONResponse(
-                {"error": "invalid_redirect_uri", "error_description": "redirect_uris required"},
+                {
+                    "error": "invalid_redirect_uri",
+                    "error_description": "redirect_uris must be a non-empty list of valid URIs",
+                },
                 status_code=400,
             )
 
@@ -177,14 +199,38 @@ class OAuthProvider:
         record = {
             "client_id": client_id,
             "client_name": client_name,
-            "redirect_uris": [str(u) for u in redirect_uris],
+            "redirect_uris": list(redirect_uris),
             "grant_types": body.get("grant_types") or ["authorization_code", "refresh_token"],
             "response_types": body.get("response_types") or ["code"],
             "token_endpoint_auth_method": body.get("token_endpoint_auth_method") or "none",
             "client_id_issued_at": int(time.time()),
         }
+        if len(self._clients) >= MAX_REGISTERED_CLIENTS:
+            del self._clients[next(iter(self._clients))]
         self._clients[client_id] = record
         return JSONResponse(record, status_code=201)
+
+    def _validate_client_redirect(
+        self, client_id: str, redirect_uri: str
+    ) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+        client = self._clients.get(client_id)
+        if client is None:
+            return None, JSONResponse(
+                {
+                    "error": "invalid_client",
+                    "error_description": "Unknown client_id. Register via /oauth/register first.",
+                },
+                status_code=400,
+            )
+        if redirect_uri not in client["redirect_uris"]:
+            return None, JSONResponse(
+                {
+                    "error": "invalid_redirect_uri",
+                    "error_description": "redirect_uri is not registered for this client.",
+                },
+                status_code=400,
+            )
+        return client, None
 
     async def authorize_get(self, request: Request) -> Response:
         params = request.query_params
@@ -202,7 +248,21 @@ class OAuthProvider:
                 status_code=400,
             )
 
-        client_name = (self._clients.get(client_id) or {}).get("client_name", client_id)
+        client, err = self._validate_client_redirect(client_id, redirect_uri)
+        if err is not None:
+            return err
+
+        if code_challenge and code_challenge_method != "S256":
+            return JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "error_description": "Only S256 code_challenge_method is supported",
+                },
+                status_code=400,
+            )
+
+        assert client is not None
+        client_name = str(client.get("client_name") or client_id)
         return HTMLResponse(
             self._render_login_page(
                 client_id=client_id,
@@ -228,7 +288,21 @@ class OAuthProvider:
         if not client_id or not redirect_uri:
             return JSONResponse({"error": "invalid_request"}, status_code=400)
 
-        client_name = (self._clients.get(client_id) or {}).get("client_name", client_id)
+        client, err = self._validate_client_redirect(client_id, redirect_uri)
+        if err is not None:
+            return err
+
+        if code_challenge and code_challenge_method != "S256":
+            return JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "error_description": "Only S256 code_challenge_method is supported",
+                },
+                status_code=400,
+            )
+
+        assert client is not None
+        client_name = str(client.get("client_name") or client_id)
         if not submitted_token or not hmac.compare_digest(
             submitted_token.encode("utf-8"), self._master_token.encode("utf-8")
         ):
@@ -263,6 +337,19 @@ class OAuthProvider:
         sep = "&" if "?" in redirect_uri else "?"
         return RedirectResponse(url=f"{redirect_uri}{sep}{urlencode(query)}", status_code=302)
 
+    @staticmethod
+    def _extract_basic_client_id(request: Request) -> str:
+        auth = request.headers.get("authorization", "")
+        scheme, _, encoded = auth.partition(" ")
+        if scheme.lower() != "basic" or not encoded:
+            return ""
+        try:
+            decoded = base64.b64decode(encoded).decode("utf-8")
+        except Exception:
+            return ""
+        client_id, sep, _ = decoded.partition(":")
+        return client_id if sep else ""
+
     async def token_endpoint(self, request: Request) -> JSONResponse:
         content_type = request.headers.get("content-type", "")
         if "application/json" in content_type:
@@ -274,6 +361,11 @@ class OAuthProvider:
             form = await request.form()
             data = {k: str(v) for k, v in form.items()}
 
+        if not data.get("client_id"):
+            basic_client_id = self._extract_basic_client_id(request)
+            if basic_client_id:
+                data["client_id"] = basic_client_id
+
         grant_type = str(data.get("grant_type", ""))
         if grant_type == "authorization_code":
             return self._handle_authorization_code(data)
@@ -284,6 +376,7 @@ class OAuthProvider:
     def _handle_authorization_code(self, data: dict[str, Any]) -> JSONResponse:
         self._prune_expired_codes()
         code = str(data.get("code", ""))
+        client_id = str(data.get("client_id", ""))
         redirect_uri = str(data.get("redirect_uri", ""))
         code_verifier = str(data.get("code_verifier", ""))
 
@@ -291,7 +384,10 @@ class OAuthProvider:
         if record is None or time.time() > record.expires_at:
             return JSONResponse({"error": "invalid_grant"}, status_code=400)
 
-        if redirect_uri and redirect_uri != record.redirect_uri:
+        if client_id and client_id != record.client_id:
+            return JSONResponse({"error": "invalid_grant"}, status_code=400)
+
+        if redirect_uri != record.redirect_uri:
             return JSONResponse({"error": "invalid_grant"}, status_code=400)
 
         if record.code_challenge:
